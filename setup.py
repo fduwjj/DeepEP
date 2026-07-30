@@ -66,6 +66,7 @@ def get_extension_hybrid_ep_cpp():
         "csrc/hybrid_ep/hybrid_ep.cu",
         "csrc/hybrid_ep/buffer/intranode.cu",
         "csrc/hybrid_ep/allocator/allocator.cu",
+        "csrc/hybrid_ep/cft/cft_endpoint.cu",
         "csrc/hybrid_ep/jit/compiler.cu",
         "csrc/hybrid_ep/executor/executor.cu",
         "csrc/hybrid_ep/extension/permute.cu",

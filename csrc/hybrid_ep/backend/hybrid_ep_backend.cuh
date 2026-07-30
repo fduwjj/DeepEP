@@ -4,6 +4,7 @@
 #pragma once
 
 #include "utils.cuh"
+#include "hybrid_ep_cft.cuh"
 #include <assert.h>
 #include <cuda_bf16.h>
 #include <cuda/ptx>
@@ -608,6 +609,18 @@ struct dispatch_kernel_param_t{
   uint32_t* expected_intra_node_flag_value; // Need 2 expected values for different parity for dispatch kernel.
   uint32_t* expected_permute_flag_value;
   uint32_t* intra_node_flag_parity;
+  // CFT (Counted Fabric Transport) path. When cft_peer_le_ids is non-null the
+  // intra-node S2G warp groups replace their TMA peer stores and the
+  // fence.release.sys + chunk-flag reduction with counted fabric puts, and the
+  // fused permute blocks gate on the hardware byte-counters below instead of
+  // intra_node_expert_output_chunk_flags. Null => byte-identical original path.
+  const uint32_t* cft_peer_le_ids;      // [NUM_OF_RANKS_PER_NODE], 0 => no CFT to that peer
+  const uint64_t* cft_peer_token_off;   // byte offset of each peer's token region
+  const uint64_t* cft_peer_prob_off;    // byte offset of each peer's prob region
+  const uint64_t* cft_peer_sf_off;      // byte offset of each peer's scaling-factor region
+  const uint64_t* cft_peer_counter_off; // byte offset of each peer's counter region
+  uint64_t* cft_local_counters;            // this rank's counter region (consumer side)
+  uint64_t* cft_expected_bytes;         // per-chunk cumulative expected byte totals
   int local_rank;
   int node_rank;
   // The number of token output by attn layer on a rank/GPU.
@@ -1429,9 +1442,32 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
                                                       float* const* remote_expert_output_prob,
                                                       float* const* remote_expert_output_scaling_factor,
                                                       uint32_t* const* intra_node_expert_output_chunk_flags,
+                                                      const uint32_t* cft_peer_le_ids,
+                                                      const uint64_t* cft_peer_token_off,
+                                                      const uint64_t* cft_peer_prob_off,
+                                                      const uint64_t* cft_peer_sf_off,
+                                                      const uint64_t* cft_peer_counter_off,
+                                                      uint64_t* cft_self_counters,
                                                       SMEM_TYPE* smem_buffer_ptr)
 {
   static_assert(NUM_OF_IN_FLIGHT_S2G < NUM_OF_STAGES, "NUM_OF_IN_FLIGHT_S2G must smaller than NUM_OF_STAGES.");
+  // CFT path: each S2G warp owns one tracking mbarrier, initialized ONCE and
+  // driven by parity for the rest of the kernel. Re-initializing it between
+  // puts would clobber the previous put's still-in-flight completion report.
+  const bool cft_enabled = (cft_peer_le_ids != nullptr);
+  __shared__ uint64_t cft_mbar_storage[INTRA_NODE_S2G_GROUP::warp_size()];
+  uint64_t* const cft_mbar = &cft_mbar_storage[INTRA_NODE_S2G_GROUP::warp_rank()];
+  unsigned cft_phase = 0;
+  // Token entries whose puts have been enqueued but not yet flushed, and the
+  // oldest such stage. A counted put reads its source tile asynchronously, so a
+  // stage may only be handed back to the producer after a flush confirms the
+  // tile has drained into the fabric injection path.
+  int cft_unflushed = 0;
+  int cft_oldest_stage = 0;
+  // Bytes this warp has enqueued since its last flush, used to flush on a byte
+  // threshold rather than per put.
+  uint32_t cft_unflushed_bytes = 0;
+  constexpr uint32_t CFT_FLUSH_BYTES = HYBRID_EP_CFT_FLUSH_BYTES;
   // Load rdma_to_attn_map using LDG.128. Each token will need 1 bool from this map.
   using rdma_to_attn_map_load_t = uint4;
   static_assert(sizeof(bool) == 1, "Bool is not 1 byte???");
@@ -1468,6 +1504,29 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
 
   // Only 1 thread per warp within the S2G warp group will be active, other threads will just exit.
   if(elect_sync(~0)){
+    if(cft_enabled){
+      cft::mbar_init(cft_mbar);
+    }
+    // Flush every counted put this warp has enqueued, then hand the stages they
+    // sourced from back to the G2S producer. Called on the byte threshold and
+    // before anything that must observe the puts having drained.
+    auto cft_flush_pending = [&](){
+      if(cft_unflushed == 0) return;
+      cft::flush(cft_mbar, &cft_phase);
+      // Tokens destined for this rank itself still travel by TMA (see
+      // cft_exchange_handles), and those stores read the same shared-memory
+      // tiles. Drain their reads too before the stages go back to the producer.
+      cuda::ptx::cp_async_bulk_wait_group_read(cuda::ptx::n32_t<0>{});
+      for(int s = 0; s < cft_unflushed; s++){
+        int notify_stage = cft_oldest_stage + s;
+        if(notify_stage >= NUM_OF_STAGES) notify_stage -= NUM_OF_STAGES;
+        cuda::ptx::mbarrier_arrive(&smem_buffer_ptr->intra_node_mbarrier_buffer[notify_stage][1]);
+      }
+      cft_oldest_stage += cft_unflushed;
+      if(cft_oldest_stage >= NUM_OF_STAGES) cft_oldest_stage -= NUM_OF_STAGES;
+      cft_unflushed = 0;
+      cft_unflushed_bytes = 0;
+    };
     // First warp(thread) will load the sparse_to_dense map for the first chunk for this CUDA block if any.
     if(INTRA_NODE_S2G_GROUP::warp_rank() == 0){
       if((int)blockIdx.x < num_of_chunks_per_rank){
@@ -1568,6 +1627,23 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
         // How many S2G token entry of current chunk have been in-flight.
         int additional_in_flight_s2g = 0;
 #endif
+        // Flattened id of this chunk inside the destination's per-rank buffer.
+        // On the CFT path this selects the destination byte-counter, so it must
+        // be available per token rather than only at the end of the chunk. It is
+        // exactly the same expression the chunk-flag path uses below.
+        const int cft_global_chunk_id = num_of_chunks_per_rank * NUM_OF_RANKS_PER_NODE * node_id
+                                      + num_of_chunks_per_rank * local_rank + i;
+        // Bytes this warp stored to THIS rank's own dense buffer for this chunk.
+        // Self is not a fabric destination, so no hardware counter bump happens
+        // for it; the warp adds these bytes to its own counter slot at the end
+        // of the chunk, after the stores have drained and been released.
+        uint64_t cft_self_bytes = 0;
+#if HYBRID_EP_CFT_DEBUG_PROD
+        // Per-(destination rank, chunk) byte totals this warp enqueues.
+        unsigned long long cft_dbg_bytes[NUM_OF_RANKS_PER_NODE];
+        #pragma unroll
+        for(int d = 0; d < NUM_OF_RANKS_PER_NODE; d++) cft_dbg_bytes[d] = 0;
+#endif
         for(int k = 0; k < num_of_routing_info_load_iter_for_current_chunk; k++){
           rdma_to_attn_map_load_t rdma_to_attn_map_data = rdma_to_attn_map_load_base_addr[k];
           #pragma unroll
@@ -1576,7 +1652,10 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
             // When permute fusion is enabled,
             // check whether there is a previous chunk's token entry S2G is in-flight and also current chunk already has NUM_OF_ADDITIONAL_IN_FLIGHT_S2G token entry S2G in-flight.
             // If so, wait for previous chunk's token entry S2G finish and notify the permute_G2S warp groups on all target ranks.
-            if(outstanding_in_flight_chunk && (additional_in_flight_s2g == NUM_OF_ADDITIONAL_IN_FLIGHT_S2G)){
+            // On the CFT path the byte-counter IS the arrival signal: the
+            // hardware bumps it at the destination as each put lands, so there
+            // is nothing to drain, fence or publish here.
+            if(!cft_enabled && outstanding_in_flight_chunk && (additional_in_flight_s2g == NUM_OF_ADDITIONAL_IN_FLIGHT_S2G)){
               // Wait for previous chunk's token entry S2G finish.
               cuda::ptx::cp_async_bulk_wait_group(cuda::ptx::n32_t<NUM_OF_ADDITIONAL_IN_FLIGHT_S2G>{});
               // Need a system-scope release memory fence to let all target ranks can observe the side effect of TMA writes of this chunk 
@@ -1616,6 +1695,12 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
               // Wait until token entry within the shared memory has been produced.
               while(!cuda::ptx::mbarrier_try_wait_parity(&smem_buffer_ptr->intra_node_mbarrier_buffer[stage][0], producer_parity)){}
 
+              // Publish this stage's shared-memory contents to the async (fabric)
+              // proxy so the counted puts below read the finished tile.
+              if(cft_enabled){
+                cft::publish_smem();
+              }
+
               // This token entry will be multicast to all ranks within this node which need this token and its properties.
               // The current implementation do the multicast by issue each unicast separately(we call it a unicast group). If NVLS can be used, we should use it here. 
               // Multicast of a src token will be ditributed to multiple S2G threads.
@@ -1628,6 +1713,54 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
                   // Only unicast to this rank if it need the current token.
                   if(output_buffer_index != -1){
                     int remote_rank_id = m * NUM_OF_OUTPUT_TOKENS_PER_LOAD_ITER + t;
+                    constexpr uint32_t CFT_TOKEN_BYTES = (uint32_t)(HIDDEN_DIM * sizeof(TOKEN_DATA_TYPE));
+                    constexpr uint32_t CFT_PROB_BYTES = (uint32_t)(NUM_OF_EXPERTS_PER_RANK * NUM_OF_RANKS_PER_NODE * sizeof(float));
+                    constexpr uint32_t CFT_SF_BYTES = (uint32_t)((HIDDEN_DIM / 128) * sizeof(float));
+                    const uint32_t cft_le = cft_enabled ? cft_peer_le_ids[remote_rank_id] : 0u;
+                    if(cft_le != 0){
+                      // Counted fabric put: the destination is addressed as an
+                      // offset into the peer's bound buffer, and the hardware
+                      // adds each put's size to the per-chunk byte-counter as it
+                      // lands. That counter is the arrival signal, so there is
+                      // no release fence and no chunk flag on this path at all.
+                      const uint64_t cft_cntr_off = cft_peer_counter_off[remote_rank_id]
+                                                  + (uint64_t)cft_global_chunk_id * cft::kCounterStride;
+                      cft::put_enqueue(cft_le,
+                                       cft_peer_token_off[remote_rank_id]
+                                         + (uint64_t)output_buffer_index * (uint64_t)CFT_TOKEN_BYTES,
+                                       cft_cntr_off,
+                                       &smem_buffer_ptr->intra_node_token_buffer[stage][0],
+                                       CFT_TOKEN_BYTES,
+                                       cft_mbar);
+                      cft_unflushed_bytes += CFT_TOKEN_BYTES;
+
+                      if constexpr(FORWARD_DISPATCH){
+                        cft::put_enqueue(cft_le,
+                                         cft_peer_prob_off[remote_rank_id]
+                                           + (uint64_t)output_buffer_index * (uint64_t)CFT_PROB_BYTES,
+                                         cft_cntr_off,
+                                         &smem_buffer_ptr->intra_node_prob_buffer[stage][0],
+                                         CFT_PROB_BYTES,
+                                         cft_mbar);
+                        cft_unflushed_bytes += CFT_PROB_BYTES;
+                      }
+
+                      if constexpr(std::is_same<TOKEN_DATA_TYPE, uint8_t>::value){
+                        cft::put_enqueue(cft_le,
+                                         cft_peer_sf_off[remote_rank_id]
+                                           + (uint64_t)output_buffer_index * (uint64_t)CFT_SF_BYTES,
+                                         cft_cntr_off,
+                                         &smem_buffer_ptr->intra_node_scaling_factor_buffer[stage][0],
+                                         CFT_SF_BYTES,
+                                         cft_mbar);
+                        cft_unflushed_bytes += CFT_SF_BYTES;
+                      }
+#if HYBRID_EP_CFT_DEBUG_PROD
+                      cft_dbg_bytes[remote_rank_id] += (unsigned long long)CFT_TOKEN_BYTES
+                        + (FORWARD_DISPATCH ? (unsigned long long)CFT_PROB_BYTES : 0ull)
+                        + (std::is_same<TOKEN_DATA_TYPE, uint8_t>::value ? (unsigned long long)CFT_SF_BYTES : 0ull);
+#endif
+                    }else{
                     // Store the token from shared to remote global.
                     TOKEN_DATA_TYPE* remote_token_addr = remote_expert_output_token[remote_rank_id] + (output_buffer_index * static_cast<int64_t>(HIDDEN_DIM));
                     cuda::ptx::cp_async_bulk(cuda::ptx::space_global,
@@ -1657,9 +1790,33 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
                                                (uint32_t)((HIDDEN_DIM / 128) * sizeof(float)));
 
                     }
+                    if(cft_enabled){
+                      // Self destination: no fabric put means no hardware
+                      // counter bump, so account for these bytes and add them
+                      // to our own counter slot at the end of the chunk.
+                      cft_self_bytes += (uint64_t)(HIDDEN_DIM * sizeof(TOKEN_DATA_TYPE))
+                        + (FORWARD_DISPATCH ? (uint64_t)(NUM_OF_EXPERTS_PER_RANK * NUM_OF_RANKS_PER_NODE * sizeof(float)) : 0ull)
+                        + (std::is_same<TOKEN_DATA_TYPE, uint8_t>::value ? (uint64_t)((HIDDEN_DIM / 128) * sizeof(float)) : 0ull);
+                    }
+                    }
                   }
                 }
               }
+              if(cft_enabled){
+                // Commit whatever self-destined TMA stores this token entry
+                // issued, so cft_flush_pending can drain their reads before the
+                // stage is recycled. An empty group is harmless.
+                cuda::ptx::cp_async_bulk_commit_group();
+                // The counted puts for this token entry are queued but not yet
+                // submitted. Hold the stage until a flush confirms the tile has
+                // drained, then hand back every stage the flush covered at once.
+                // Flushing on a byte threshold rather than per put keeps the
+                // fabric queue fed instead of round-tripping on every token.
+                cft_unflushed += 1;
+                if(cft_unflushed >= NUM_OF_IN_FLIGHT_S2G || cft_unflushed_bytes >= CFT_FLUSH_BYTES){
+                  cft_flush_pending();
+                }
+              }else{
               // Commit the previous issued S2G TMA instructions for the same shared memory token entry to a bulk async copy group.
               cuda::ptx::cp_async_bulk_commit_group();
               // Add 1 more in-flight S2G token entry to the counter.
@@ -1674,7 +1831,8 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
                 int notify_stage = (stage - NUM_OF_IN_FLIGHT_S2G) >= 0 ? (stage - NUM_OF_IN_FLIGHT_S2G) : (stage - NUM_OF_IN_FLIGHT_S2G + NUM_OF_STAGES);
                 cuda::ptx::mbarrier_arrive(&smem_buffer_ptr->intra_node_mbarrier_buffer[notify_stage][1]);
               }
-              
+              }
+
               // Goto next token entry in shared memory.
               stage += 1;
               if(stage == NUM_OF_STAGES){
@@ -1688,13 +1846,45 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
             }
           }
         }
+        // Publish this chunk's self-destined TMA stores and bump this rank's own
+        // byte-counter by exactly the bytes they carried. The permute blocks
+        // gate on that counter with ld.acquire.sys, so the stores have to be
+        // drained and released first -- the same release protocol the chunk-flag
+        // path used, just targeting the counter the CFT consumer already polls.
+        if(cft_enabled && cft_self_bytes != 0){
+          cuda::ptx::cp_async_bulk_wait_group(cuda::ptx::n32_t<0>{});
+          asm volatile("fence.release.sys;" ::: "memory");
+          uint64_t* cft_self_slot = cft_self_counters
+            + (uint64_t)cft_global_chunk_id * (cft::kCounterStride / sizeof(uint64_t));
+          asm volatile("red.relaxed.sys.global.add.u64 [%0], %1;"
+                       :
+                       : "l"(__cvta_generic_to_global(cft_self_slot)), "l"(cft_self_bytes)
+                       : "memory");
+        }
+#if HYBRID_EP_CFT_DEBUG_PROD
+        if(cft_enabled){
+          #pragma unroll
+          for(int d = 0; d < NUM_OF_RANKS_PER_NODE; d++){
+            if(cft_dbg_bytes[d] != 0){
+#ifdef HYBRID_EP_BUILD_PERMUTE_FUSION_ENABLE
+              const int cft_dbg_fused = 1;
+#else
+              const int cft_dbg_fused = 0;
+#endif
+              printf("[CFT-PROD] fused=%d src=%d blk=%d wr=%d dst=%d gid=%d bytes=%llu\n",
+                     cft_dbg_fused, local_rank, (int)blockIdx.x, (int)INTRA_NODE_S2G_GROUP::warp_rank(),
+                     d, cft_global_chunk_id, cft_dbg_bytes[d]);
+            }
+          }
+        }
+#endif
 #ifdef HYBRID_EP_BUILD_PERMUTE_FUSION_ENABLE
         // When permute fusion is enabled, we need to notify the permute_G2S warp groups of all target ranks in this node that a chunks is ready to be consumed.
         // Calculate what is the global chunk id of the current chunk within the per-rank buffer.
         int global_chunk_id = num_of_chunks_per_rank * NUM_OF_RANKS_PER_NODE * node_id + num_of_chunks_per_rank * local_rank + i;
         // If the current chunk does not have NUM_OF_ADDITIONAL_IN_FLIGHT_S2G dst token entry in-flight, which is possible of rdma_to_attn map is really sparse.
         // We need to wait for both previous and current chunks' S2G entry to finish and notify the permute_G2S warp groups.
-        if(outstanding_in_flight_chunk){
+        if(!cft_enabled && outstanding_in_flight_chunk){
           // Wait for all previous chunk's(i.e. previous and current chunk) S2G finish.
           cuda::ptx::cp_async_bulk_wait_group(cuda::ptx::n32_t<0>{});
           // Need a system-scope release memory fence to let all target ranks can observe the side effect of TMA writes of this chunk 
@@ -1744,7 +1934,7 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
 #ifdef HYBRID_EP_BUILD_PERMUTE_FUSION_ENABLE
     // When all chunks have been processed, we need to check whether the last chunk is still in-flight.
     // If so, wait for it and notify the permute_G2S warp groups.
-    if(outstanding_in_flight_chunk){
+    if(!cft_enabled && outstanding_in_flight_chunk){
       // Wait for the last chunk's S2G finish.
       cuda::ptx::cp_async_bulk_wait_group(cuda::ptx::n32_t<0>{});
       // Need a system-scope release memory fence to let all target ranks can observe the side effect of TMA writes of this chunk 
@@ -1771,6 +1961,25 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
       }
     }
 #endif
+    // Submit whatever counted puts are still queued. Without this the tail of
+    // the last chunk would never reach the fabric and the consumer would spin
+    // on a byte-counter that can no longer advance.
+    if(cft_enabled){
+      cft_flush_pending();
+#if HYBRID_EP_CFT_DEBUG
+      const unsigned cft_faults = cft::fault_count(cft_mbar);
+#ifdef HYBRID_EP_BUILD_PERMUTE_FUSION_ENABLE
+      const int cft_dbg_fused_end = 1;
+#else
+      const int cft_dbg_fused_end = 0;
+#endif
+      if(cft_faults != 0){
+        printf("[CFT-PROD-DONE] fused=%d src=%d blk=%d wr=%d faults=%u\n",
+               cft_dbg_fused_end, local_rank, (int)blockIdx.x,
+               (int)INTRA_NODE_S2G_GROUP::warp_rank(), cft_faults);
+      }
+#endif
+    }
   }
 }
 
@@ -1789,7 +1998,8 @@ template<typename PERMUTE_G2S_GROUP,
          int NUM_OF_PERMUTE_BLOCKS,
          int NUM_OF_DISPATCH_BLOCKS, // In current design, each dispatch grid has N dispatch blocks + M permute blocks, with dispatch block come first to minimize code change.
          bool FORWARD_DISPATCH>
-inline __device__ void permute_G2S_warp_group_device_function(const int node_rank,
+inline __device__ void permute_G2S_warp_group_device_function(const int cft_local_rank,
+                                                              const int node_rank,
                                                               const int num_of_tokens_per_rank,
                                                               const uint32_t* expected_flag_value,
                                                               const int32_t* dense_chunk_layout,
@@ -1797,8 +2007,20 @@ inline __device__ void permute_G2S_warp_group_device_function(const int node_ran
                                                               const float* remote_expert_output_prob,
                                                               const float* remote_expert_output_scaling_factor,
                                                               uint32_t* intra_node_expert_output_chunk_flags,
+                                                              const uint64_t* cft_local_counters,
+                                                              uint64_t* cft_expected_bytes,
                                                               SMEM_TYPE* smem_buffer_ptr)
-{ 
+{
+  // When CFT is active the arrival gate is a hardware byte-counter instead of a
+  // generation flag. Each producer put adds its size to the counter for this
+  // chunk, so the consumer waits for the exact number of bytes the chunk owes
+  // it -- which it already knows, because dense_chunk_layout gives the token
+  // count and every token contributes a fixed number of bytes.
+  const bool cft_enabled = (cft_local_counters != nullptr);
+  constexpr uint64_t CFT_BYTES_PER_TOKEN =
+      (uint64_t)(HIDDEN_DIM * sizeof(TOKEN_DATA_TYPE))
+      + (FORWARD_DISPATCH ? (uint64_t)(NUM_OF_EXPERTS_PER_RANK * NUM_OF_RANKS_PER_NODE * sizeof(float)) : 0ull)
+      + (std::is_same<TOKEN_DATA_TYPE, uint8_t>::value ? (uint64_t)((HIDDEN_DIM / 128) * sizeof(float)) : 0ull);
   // How many chunks per rank. Including full chunks and the remainder chunk.
   const int num_of_chunks_per_rank = ((num_of_tokens_per_rank - 1) / NUM_OF_TOKENS_PER_CHUNK) + 1;
   constexpr int MAX_NUM_OF_CHUNKS_PER_RANK = ((MAX_NUM_OF_TOKENS_PER_RANK - 1) / NUM_OF_TOKENS_PER_CHUNK) + 1;
@@ -1814,6 +2036,20 @@ inline __device__ void permute_G2S_warp_group_device_function(const int node_ran
 
   // Only 1 thread within the permute G2S warp will be active, other threads will just exit if no residue flag need to updated.
   if(elect_sync(~0)){
+#if HYBRID_EP_CFT_DEBUG
+    // Snapshot of the incoming byte counters at kernel entry: this reflects
+    // everything every producer has put since the endpoint was created.
+    if(cft_enabled && (int)blockIdx.x == NUM_OF_DISPATCH_BLOCKS){
+      for(int src = 0; src < NUM_OF_RANKS_PER_NODE; src++){
+        for(int c = 0; c < 2; c++){
+          int g = src * num_of_chunks_per_rank + c;
+          printf("[CFT-CNTR-ENTRY] me=%d g=%d cnt=%llu exp=%llu\n", cft_local_rank, g,
+                 (unsigned long long)cft_local_counters[(size_t)g * (cft::kCounterStride / sizeof(uint64_t))],
+                 (unsigned long long)cft_expected_bytes[g]);
+        }
+      }
+    }
+#endif
     // Loop through all data chunk. Data(chunk) parallel between multiple permute CUDA blocks.
     // We flatten the global chunk id of all attn chunks.
     // Need to take the dispatch block's offset into account.
@@ -1861,6 +2097,28 @@ inline __device__ void permute_G2S_warp_group_device_function(const int node_ran
       // Check if the current chunk is ready to be consumed within the local per-rank buffer.
       // The chunk within the local per-rank buffer is produced by S2G warp group of all rank within this node(a.k.a peer ranks). 
       // Should poll the flag produced by peer ranks' atomic reduce add before consuming the chunk.
+      if(cft_enabled){
+        // The counter is monotonic and is never reset -- that is what makes it
+        // graph-replay safe -- so the target has to accumulate across calls
+        // rather than being recomputed from this call's token count alone.
+        // Exactly one permute block owns a given chunk id, so this
+        // read-modify-write needs no atomics.
+        const uint64_t target = cft_expected_bytes[current_global_id]
+                              + (uint64_t)num_of_tokens_for_current_chunk * CFT_BYTES_PER_TOKEN;
+        unsigned long long cft_got =
+          cft::poll_counter(cft_local_counters + (current_global_id * (cft::kCounterStride / sizeof(uint64_t))),
+                            target);
+#if HYBRID_EP_CFT_DEBUG
+        if(cft_got < target){
+          printf("[CFT-CONS-TIMEOUT] me=%d blk=%d gid=%d node=%d rank=%d chunk=%d ntok=%d prev=%llu target=%llu got=%llu\n",
+                 cft_local_rank, (int)blockIdx.x, current_global_id, current_node_id, current_rank_id, current_chunk_id,
+                 num_of_tokens_for_current_chunk,
+                 (unsigned long long)cft_expected_bytes[current_global_id],
+                 (unsigned long long)target, cft_got);
+        }
+#endif
+        cft_expected_bytes[current_global_id] = target;
+      }else{
       const uint32_t* flag_location = intra_node_expert_output_chunk_flags + current_global_id;
       uint32_t intra_node_chunk_flag = 0;
       do{
@@ -1871,6 +2129,7 @@ inline __device__ void permute_G2S_warp_group_device_function(const int node_ran
                       : "l"(__cvta_generic_to_global(flag_location))
                       : "memory");
       }while(intra_node_chunk_flag != *expected_flag_value);
+      }
 
       const TOKEN_DATA_TYPE* token_load_base_addr = remote_expert_output_token + current_chunk_starting_location_within_expert_output_buffer * static_cast<int64_t>(HIDDEN_DIM);
       const float* prob_load_base_addr;
@@ -1941,6 +2200,10 @@ inline __device__ void permute_G2S_warp_group_device_function(const int node_ran
     }
   }
   // Update residue flags in intra_node_expert_output_chunk_flags. Write-and-forget operations.
+  // Not needed on the CFT path: unused chunk slots simply never have bytes put
+  // to them, and their accumulated expectation stays where it was, so producer
+  // and consumer remain consistent without any fix-up.
+  if(cft_enabled) return;
   int residue_flag_count = (MAX_NUM_OF_CHUNKS_PER_RANK * NUM_OF_RANKS_PER_NODE * NUM_OF_NODES) - num_of_total_attn_chunks;
   // The residue flags will be updated by all threads of the permute_G2S warp group of all permute CUDA block. Calculate how many threads to perform this update oeprations.
   constexpr int RESIDUE_FLAG_UPDATE_THREAD_COUNT = PERMUTE_G2S_GROUP::size() * NUM_OF_PERMUTE_BLOCKS;
@@ -4435,7 +4698,9 @@ __global__ void dispatch_kernel(const __grid_constant__ dispatch_kernel_param_t<
       S2G_warp_group_device_function
       <INTRA_NODE_S2G_GROUP, TOKEN_DATA_TYPE, cur_smem_t, NUM_OF_STAGES, NUM_OF_IN_FLIGHT_S2G, NUM_OF_ADDITIONAL_IN_FLIGHT_S2G, HIDDEN_DIM, NUM_OF_TOKENS_PER_CHUNK, NUM_OF_EXPERTS_PER_RANK, NUM_OF_RANKS_PER_NODE, NUM_OF_NODES, NUM_OF_BLOCKS, FORWARD_DISPATCH>
       (param.local_rank, param.node_rank, param.num_of_tokens_per_rank, param.rdma_to_attn_map, param.sparse_to_dense_map, param.expert_output_token, param.expert_output_prob,
-      param.expert_output_scaling_factor, param.intra_node_expert_output_chunk_flags, smem_buffer_ptr);
+      param.expert_output_scaling_factor, param.intra_node_expert_output_chunk_flags,
+    param.cft_peer_le_ids, param.cft_peer_token_off, param.cft_peer_prob_off, param.cft_peer_sf_off,
+    param.cft_peer_counter_off, param.cft_local_counters, smem_buffer_ptr);
     }else{
       // Too many threads, should not goes here.
     }
@@ -4446,8 +4711,9 @@ __global__ void dispatch_kernel(const __grid_constant__ dispatch_kernel_param_t<
       permute_G2S_warp_group_device_function
       <PERMUTE_G2S_GROUP, TOKEN_DATA_TYPE, cur_permute_block_smem_t, NUM_OF_STAGES_PERMUTE_BLOCK, HIDDEN_DIM, NUM_OF_TOKENS_PER_CHUNK, MAX_NUM_OF_TOKENS_PER_RANK,
       NUM_OF_EXPERTS_PER_RANK, NUM_OF_RANKS_PER_NODE, NUM_OF_NODES, NUM_OF_PERMUTE_BLOCKS, NUM_OF_BLOCKS, FORWARD_DISPATCH>
-      (param.node_rank, param.num_of_tokens_per_rank, param.expected_permute_flag_value, param.dense_chunk_layout, param.expert_output_token[param.local_rank], 
-      param.expert_output_prob[param.local_rank], param.expert_output_scaling_factor[param.local_rank], param.intra_node_expert_output_chunk_flags[param.local_rank], permute_block_smem_buffer_ptr);
+      (param.local_rank, param.node_rank, param.num_of_tokens_per_rank, param.expected_permute_flag_value, param.dense_chunk_layout, param.expert_output_token[param.local_rank],
+      param.expert_output_prob[param.local_rank], param.expert_output_scaling_factor[param.local_rank], param.intra_node_expert_output_chunk_flags[param.local_rank],
+      param.cft_local_counters, param.cft_expected_bytes, permute_block_smem_buffer_ptr);
     }else if(threadIdx_x_int < PERMUTE_G2S_GROUP::size() + PERMUTE_S2G_GROUP::size()){
       // Permute S2G warp groups.
       permute_S2G_warp_group_device_function
@@ -4494,7 +4760,9 @@ __global__ void dispatch_kernel(const __grid_constant__ dispatch_kernel_param_t<
     S2G_warp_group_device_function
     <INTRA_NODE_S2G_GROUP, TOKEN_DATA_TYPE, cur_smem_t, NUM_OF_STAGES, NUM_OF_IN_FLIGHT_S2G, NUM_OF_ADDITIONAL_IN_FLIGHT_S2G, HIDDEN_DIM, NUM_OF_TOKENS_PER_CHUNK, NUM_OF_EXPERTS_PER_RANK, NUM_OF_RANKS_PER_NODE, NUM_OF_NODES, NUM_OF_BLOCKS, FORWARD_DISPATCH>
     (param.local_rank, param.node_rank, param.num_of_tokens_per_rank, param.rdma_to_attn_map, param.sparse_to_dense_map, param.expert_output_token, param.expert_output_prob,
-    param.expert_output_scaling_factor, param.intra_node_expert_output_chunk_flags, smem_buffer_ptr);
+    param.expert_output_scaling_factor, param.intra_node_expert_output_chunk_flags,
+    param.cft_peer_le_ids, param.cft_peer_token_off, param.cft_peer_prob_off, param.cft_peer_sf_off,
+    param.cft_peer_counter_off, param.cft_local_counters, smem_buffer_ptr);
   }else{
     // Too many threads, should not goes here.
   }

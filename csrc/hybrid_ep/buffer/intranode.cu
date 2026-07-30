@@ -23,6 +23,29 @@ void NVLCoordinator::destroy() {
     free_buffer(this->preprocessing_tmp, false);
     free_buffer(this->preprocessing_local_experts_tmp, false);
 
+    // On the CFT path the three dispatch output pointers are views into the
+    // endpoint-bound allocation, not allocations of their own. Detach them so
+    // the generic frees below skip them, and let the endpoint release that
+    // memory after it has been unbound.
+    const bool cft_had_buffer = (cft.recv_base != 0);
+    const uint64_t cft_token_off = cft.token_off;
+    const uint64_t cft_prob_off = cft.prob_off;
+    const uint64_t cft_sf_off = cft.sf_off;
+    if (cft_had_buffer) {
+        dispatch_buffers.expert_output_token = nullptr;
+        dispatch_buffers.expert_output_prob = nullptr;
+        dispatch_buffers.expert_output_scaling_factor = nullptr;
+        dispatch_buffers.cft_peer_le_ids = nullptr;
+        dispatch_buffers.cft_peer_token_off = nullptr;
+        dispatch_buffers.cft_peer_prob_off = nullptr;
+        dispatch_buffers.cft_peer_sf_off = nullptr;
+        dispatch_buffers.cft_peer_counter_off = nullptr;
+        dispatch_buffers.cft_local_counters = nullptr;
+        dispatch_buffers.cft_expected_bytes = nullptr;
+        hybrid_ep::cft_destroy_endpoint(cft);
+        cft_active = false;
+    }
+
     // Clean up dispatch buffers
     if (!use_shared_buffer) {
         free_buffer(dispatch_buffers.expert_output_token, true);
@@ -40,6 +63,17 @@ void NVLCoordinator::destroy() {
     if (dispatch_buffers.expert_output_token_all_ranks != nullptr) {
         for (int i = 0; i < buffer_config.num_of_ranks_per_node; i++) {
             if (i != local_rank) {
+                if (cft_had_buffer) {
+                    // These were shifted to their region inside the peer's bound
+                    // allocation; close_handle unmaps at the pointer it is given,
+                    // so hand back the mapping base it actually returned.
+                    dispatch_buffers.expert_output_token_all_ranks[i] =
+                        reinterpret_cast<uint8_t*>(dispatch_buffers.expert_output_token_all_ranks[i]) - cft_token_off;
+                    dispatch_buffers.expert_output_prob_all_ranks[i] = reinterpret_cast<float*>(
+                        reinterpret_cast<uint8_t*>(dispatch_buffers.expert_output_prob_all_ranks[i]) - cft_prob_off);
+                    dispatch_buffers.expert_output_scaling_factor_all_ranks[i] = reinterpret_cast<float*>(
+                        reinterpret_cast<uint8_t*>(dispatch_buffers.expert_output_scaling_factor_all_ranks[i]) - cft_sf_off);
+                }
                 remote_allocator->close_handle(dispatch_buffers.expert_output_token_all_ranks[i]);
                 remote_allocator->close_handle(dispatch_buffers.expert_output_prob_all_ranks[i]);
                 remote_allocator->close_handle(dispatch_buffers.expert_output_scaling_factor_all_ranks[i]);
@@ -168,12 +202,93 @@ void NVLCoordinator::update_config(BufferConfig config) {
                               config.num_of_nodes;
 }
 
+// Phase 1 of the counted-fabric path: create the endpoint-bound buffer that
+// this rank's dispatch output regions will live in.
+//
+// This has to happen BEFORE the memory handles are packed and exchanged. A
+// counted put addresses its destination as an offset into one bound region, so
+// the token/prob/scaling-factor regions must be re-homed into a single fabric
+// allocation -- and peers have to learn about that allocation, not the one it
+// replaced. Doing the move after the exchange leaves every peer still writing
+// the old buffer while the local permute reads the new one, which shows up as a
+// silent correctness failure on the non-fused dispatch path.
+bool NVLCoordinator::setup_cft_buffer() {
+    const char* env = std::getenv("HYBRID_EP_CFT");
+    if (env == nullptr || std::string(env) == "0" || std::string(env) == "false") return false;
+
+    // Scope of this path today: multi-node would need the RDMA staging path to
+    // agree on the same layout, and FP8 adds a third region whose byte
+    // accounting is untested.
+    if (buffer_config.num_of_nodes != 1) {
+        if (local_rank == 0) fprintf(stderr, "[hybrid_ep][cft] disabled: only num_of_nodes == 1 is supported\n");
+        return false;
+    }
+    if (buffer_config.token_data_type != APP_TOKEN_DATA_TYPE::UINT16) {
+        if (local_rank == 0) fprintf(stderr, "[hybrid_ep][cft] disabled: only BF16 tokens are supported\n");
+        return false;
+    }
+
+    int device_id = -1;
+    CUDA_CHECK(cudaGetDevice(&device_id));
+
+    const size_t sizeof_token = get_token_data_type_size(buffer_config.token_data_type);
+    const size_t token_bytes = static_cast<size_t>(max_num_of_tokens) * buffer_config.hidden_dim * sizeof_token;
+    const size_t prob_bytes = static_cast<size_t>(max_num_of_tokens) *
+        (buffer_config.num_of_experts_per_rank * buffer_config.num_of_ranks_per_node) * sizeof(float);
+    const size_t sf_bytes = static_cast<size_t>(max_num_of_tokens) * (buffer_config.hidden_dim / 128) * sizeof(float);
+    const uint64_t num_counters = static_cast<uint64_t>(buffer_config.num_of_dispatch_chunks) *
+        buffer_config.num_of_ranks_per_node * buffer_config.num_of_nodes;
+
+    if (!hybrid_ep::cft_create_endpoint(cft, device_id, token_bytes, prob_bytes, sf_bytes, num_counters)) {
+        fprintf(stderr, "[hybrid_ep][cft] disabled: endpoint creation failed on rank %d\n", local_rank);
+        return false;
+    }
+    return true;
+}
+
+// Phase 2: exchange endpoint handles and import every intra-node peer. Runs
+// after the memory-handle exchange because it is a separate collective; every
+// rank must reach it, including any that failed phase 1.
+void NVLCoordinator::finalize_cft() {
+    cft_active = false;
+    if (cft.recv_base == 0) return;
+
+    hybrid_ep::cft_exchange_handles(cft, process_group, node_rank * buffer_config.num_of_ranks_per_node + local_rank,
+                                    group_size, buffer_config.num_of_ranks_per_node);
+
+    // All-or-nothing. A peer we could not import would keep using TMA stores,
+    // which still land correctly in the bound buffer, but its arrivals would
+    // never show up in the byte-counters the permute blocks poll.
+    bool all_peers = cft.enabled;
+    for (int r = 0; all_peers && r < buffer_config.num_of_ranks_per_node; r++) {
+        if (r != local_rank && cft.peer_le_ids[r] == 0) all_peers = false;
+    }
+    if (!all_peers) {
+        if (local_rank == 0) fprintf(stderr, "[hybrid_ep][cft] inactive: not every intra-node peer could be imported\n");
+        return;
+    }
+
+    dispatch_buffers.cft_peer_le_ids = cft.peer_le_ids_dev;
+    dispatch_buffers.cft_peer_token_off = cft.peer_token_off_dev;
+    dispatch_buffers.cft_peer_prob_off = cft.peer_prob_off_dev;
+    dispatch_buffers.cft_peer_sf_off = cft.peer_sf_off_dev;
+    dispatch_buffers.cft_peer_counter_off = cft.peer_counter_off_dev;
+    dispatch_buffers.cft_local_counters = cft.local_counters;
+    dispatch_buffers.cft_expected_bytes = cft.expected_bytes_accum;
+
+    cft_active = true;
+    if (local_rank == 0) {
+        fprintf(stderr, "[hybrid_ep][cft] enabled: counted fabric puts replace intra-node TMA + chunk flags\n");
+    }
+}
+
 void NVLCoordinator::allocate_buffers() {
     allocate_preprocessing_buffers();
     // If use_shared_buffer is true, the combine buffers and dispatch buffers share the same memory. So we need to allocate the combine buffers first.
     allocate_combine_buffers();
     allocate_dispatch_buffers();
     exchange_remote_nvl_info();
+    finalize_cft();
 }
 
 void NVLCoordinator::allocate_preprocessing_buffers() {
@@ -200,17 +315,29 @@ void NVLCoordinator::allocate_dispatch_buffers() {
                                    (buffer_config.num_of_experts_per_rank * buffer_config.num_of_ranks_per_node);
     auto expert_output_scaling_factor_elts = max_num_of_tokens * (buffer_config.hidden_dim / 128);
   
-    // Allocate main buffers
-    if (use_shared_buffer) {
+    // Allocate main buffers. When the counted-fabric path is available all three
+    // regions become views into one endpoint-bound allocation instead, so that
+    // a counted put can address them as offsets from a single endpoint. Note
+    // this opts out of use_shared_buffer for dispatch: combine keeps its own
+    // allocation, which costs memory but stays correct because dispatch and
+    // combine never run concurrently.
+    const bool cft_buffer = setup_cft_buffer();
+    if (cft_buffer) {
+      auto cft_base = reinterpret_cast<uint8_t*>(cft.recv_base);
+      dispatch_buffers.expert_output_token = cft_base + cft.token_off;
+      dispatch_buffers.expert_output_prob = reinterpret_cast<float*>(cft_base + cft.prob_off);
+      dispatch_buffers.expert_output_scaling_factor = reinterpret_cast<float*>(cft_base + cft.sf_off);
+    } else if (use_shared_buffer) {
       assert(combine_buffers.expert_input_token != nullptr);
       assert(combine_buffers.expert_input_prob != nullptr);
       dispatch_buffers.expert_output_token = combine_buffers.expert_input_token;
       dispatch_buffers.expert_output_prob = combine_buffers.expert_input_prob;
+      remote_allocator->allocate((void**)&dispatch_buffers.expert_output_scaling_factor, expert_output_scaling_factor_elts * sizeof(float));
     } else {
       remote_allocator->allocate((void**)&dispatch_buffers.expert_output_token, expert_output_token_elts * sizeof_token_data_type);
       remote_allocator->allocate((void**)&dispatch_buffers.expert_output_prob, expert_output_prob_elts * sizeof(float));
+      remote_allocator->allocate((void**)&dispatch_buffers.expert_output_scaling_factor, expert_output_scaling_factor_elts * sizeof(float));
     }
-    remote_allocator->allocate((void**)&dispatch_buffers.expert_output_scaling_factor, expert_output_scaling_factor_elts * sizeof(float));
   
     // Allocate and initialize synchronization buffers
     if (local_rank == 0) {
@@ -389,6 +516,19 @@ void NVLCoordinator::open_handles_from_other_ranks(
         remote_allocator->open_handle(
             (void**)&dispatch_buffers.intra_node_expert_output_chunk_flags_all_ranks[i],
             &chunk_flags_handle);
+        if (cft.recv_base != 0) {
+          // All three regions live inside one allocation on the CFT path, so
+          // every handle describes that whole allocation and open_handle hands
+          // back its base. Shift each pointer to its region. The layout is
+          // derived purely from the config, so it is identical on every rank
+          // and the local offsets apply to peers unchanged.
+          auto peer_base = reinterpret_cast<uint8_t*>(dispatch_buffers.expert_output_token_all_ranks[i]);
+          dispatch_buffers.expert_output_token_all_ranks[i] = peer_base + cft.token_off;
+          dispatch_buffers.expert_output_prob_all_ranks[i] = reinterpret_cast<float*>(
+              reinterpret_cast<uint8_t*>(dispatch_buffers.expert_output_prob_all_ranks[i]) + cft.prob_off);
+          dispatch_buffers.expert_output_scaling_factor_all_ranks[i] = reinterpret_cast<float*>(
+              reinterpret_cast<uint8_t*>(dispatch_buffers.expert_output_scaling_factor_all_ranks[i]) + cft.sf_off);
+        }
       } else {
         // For local rank, use direct pointer assignment
         dispatch_buffers.expert_output_token_all_ranks[i] =
