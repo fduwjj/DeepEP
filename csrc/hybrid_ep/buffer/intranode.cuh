@@ -11,6 +11,7 @@
 #include "coordinator.cuh"
 #include "allocator/allocator.cuh"
 #include "backend/hybrid_ep_backend.cuh"
+#include "cft/cft_endpoint.cuh"
 
 struct IntraNodeDispatchBuffers {
     APP_TOKEN_DATA_TYPE data_type;
@@ -28,6 +29,15 @@ struct IntraNodeDispatchBuffers {
     uint32_t *    expected_permute_flag_value = nullptr;
     uint32_t *    intra_node_expert_output_chunk_flags = nullptr;              // Local rank's chunk flags buffer
     uint32_t **   intra_node_expert_output_chunk_flags_all_ranks = nullptr;  // Host array of per-rank device pointers
+    // CFT path. All null unless a counted-fabric endpoint was established with
+    // every intra-node peer; the kernel branches on cft_peer_le_ids.
+    const uint32_t * cft_peer_le_ids = nullptr;
+    const uint64_t * cft_peer_token_off = nullptr;
+    const uint64_t * cft_peer_prob_off = nullptr;
+    const uint64_t * cft_peer_sf_off = nullptr;
+    const uint64_t * cft_peer_counter_off = nullptr;
+    uint64_t * cft_local_counters = nullptr;
+    uint64_t *       cft_expected_bytes = nullptr;
 };
 
 struct IntraNodeCombineBuffers {
@@ -80,6 +90,24 @@ private:
     // Remote memory handles
     torch::Tensor dispatch_memory_handles;
     torch::Tensor combine_memory_handles;
+
+    // CFT (counted fabric transport) replacement for the dispatch S2G TMA
+    // stores + chunk-flag handshake. Enabled by HYBRID_EP_CFT=1, and only when
+    // every intra-node peer's endpoint imports successfully -- a partial
+    // rollout would leave some peers writing the old buffer while the permute
+    // blocks read the CFT one.
+    hybrid_ep::CftEndpoint cft;
+    bool cft_active = false;
+
+private:
+    // Create the endpoint-bound buffer that will hold this rank's dispatch
+    // output regions. Returns false (and leaves the endpoint torn down) if CFT
+    // is not requested or not usable, in which case the caller allocates the
+    // regions the ordinary way.
+    bool setup_cft_buffer();
+    // Exchange endpoint handles and import every peer. Must run after the
+    // memory-handle exchange, since it is a second collective.
+    void finalize_cft();
 
     void allocate_preprocessing_buffers();
     void allocate_dispatch_buffers();

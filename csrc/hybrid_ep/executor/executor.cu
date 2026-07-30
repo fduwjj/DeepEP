@@ -280,10 +280,22 @@ void Executor::dispatch_core(HybridEpConfigInstance config, DispatchArgs& args) 
         param.num_of_local_experts_tokens = args.tokens_per_expert.data_ptr<int32_t>();
         param.expected_permute_flag_value = intra_node_dispatch_buffers->expected_permute_flag_value;
         for (int i = 0; i < config.num_of_ranks_per_node; i++) {
-            param.intra_node_expert_output_chunk_flags[i] = 
+            param.intra_node_expert_output_chunk_flags[i] =
                 intra_node_dispatch_buffers->intra_node_expert_output_chunk_flags_all_ranks[i];
         }
     }
+
+    // CFT is only wired up alongside permute fusion: the byte-counters are
+    // polled by the fused permute blocks, so without them nothing would observe
+    // arrivals and the counted puts would have no consumer.
+    const bool cft_ok = args.fuse_permute_dispatch && intra_node_dispatch_buffers->cft_peer_le_ids != nullptr;
+    param.cft_peer_le_ids = cft_ok ? intra_node_dispatch_buffers->cft_peer_le_ids : nullptr;
+    param.cft_peer_token_off = cft_ok ? intra_node_dispatch_buffers->cft_peer_token_off : nullptr;
+    param.cft_peer_prob_off = cft_ok ? intra_node_dispatch_buffers->cft_peer_prob_off : nullptr;
+    param.cft_peer_sf_off = cft_ok ? intra_node_dispatch_buffers->cft_peer_sf_off : nullptr;
+    param.cft_peer_counter_off = cft_ok ? intra_node_dispatch_buffers->cft_peer_counter_off : nullptr;
+    param.cft_local_counters = cft_ok ? intra_node_dispatch_buffers->cft_local_counters : nullptr;
+    param.cft_expected_bytes = cft_ok ? intra_node_dispatch_buffers->cft_expected_bytes : nullptr;
 
     // Misc
     param.local_rank = local_rank;
