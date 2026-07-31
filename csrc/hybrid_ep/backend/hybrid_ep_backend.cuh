@@ -1500,6 +1500,11 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
   bool outstanding_in_flight_chunk = false;
   // global chunk id in per-rank buffer for previous chunk. Used for updating flags.
   int last_chunk_global_chunk_id;
+  // On the CFT path, self-destined bytes of the previous chunk. Carried across
+  // the chunk boundary for the same reason the flag path carries
+  // last_chunk_global_chunk_id: the release for chunk N is issued partway into
+  // chunk N+1, at a drain depth of NUM_OF_ADDITIONAL_IN_FLIGHT_S2G rather than 0.
+  uint64_t cft_self_bytes_last_chunk = 0;
 #endif
 
   // Only 1 thread per warp within the S2G warp group will be active, other threads will just exit.
@@ -1526,6 +1531,21 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
       if(cft_oldest_stage >= NUM_OF_STAGES) cft_oldest_stage -= NUM_OF_STAGES;
       cft_unflushed = 0;
       cft_unflushed_bytes = 0;
+    };
+    // Publish a chunk's self-destined bytes into this rank's own counter slot.
+    // Self stays on TMA deliberately (reaching local memory through this
+    // transport is slower than a plain pointer store), so the hardware never
+    // bumps the counter for it and software has to. The caller is
+    // responsible for having drained the stores and issued fence.release.sys
+    // first, exactly as the chunk-flag path does before its red.add.u32.
+    auto cft_bump_self = [&](int chunk_id, uint64_t bytes){
+      if(bytes == 0) return;
+      uint64_t* slot = cft_self_counters
+        + (uint64_t)chunk_id * (cft::kCounterStride / sizeof(uint64_t));
+      asm volatile("red.relaxed.sys.global.add.u64 [%0], %1;"
+                   :
+                   : "l"(__cvta_generic_to_global(slot)), "l"(bytes)
+                   : "memory");
     };
     // First warp(thread) will load the sparse_to_dense map for the first chunk for this CUDA block if any.
     if(INTRA_NODE_S2G_GROUP::warp_rank() == 0){
@@ -1655,16 +1675,23 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
             // On the CFT path the byte-counter IS the arrival signal: the
             // hardware bumps it at the destination as each put lands, so there
             // is nothing to drain, fence or publish here.
-            if(!cft_enabled && outstanding_in_flight_chunk && (additional_in_flight_s2g == NUM_OF_ADDITIONAL_IN_FLIGHT_S2G)){
+            if(outstanding_in_flight_chunk && (additional_in_flight_s2g == NUM_OF_ADDITIONAL_IN_FLIGHT_S2G)){
               // Wait for previous chunk's token entry S2G finish.
               cuda::ptx::cp_async_bulk_wait_group(cuda::ptx::n32_t<NUM_OF_ADDITIONAL_IN_FLIGHT_S2G>{});
-              // Need a system-scope release memory fence to let all target ranks can observe the side effect of TMA writes of this chunk 
+              // Need a system-scope release memory fence to let all target ranks can observe the side effect of TMA writes of this chunk
               // before they can observe the update of the flags.
               // Required for both intra-node (NVLink peer memory) and inter-node communication.
               asm volatile("fence.release.sys;"
                            :
-                           : 
+                           :
                            : "memory");
+              if(cft_enabled){
+                // Only the self share travels by TMA here, so only it needs a
+                // software release. Peer arrivals were counted by the hardware
+                // as the puts landed.
+                cft_bump_self(last_chunk_global_chunk_id, cft_self_bytes_last_chunk);
+                cft_self_bytes_last_chunk = 0;
+              }else{
               // Notify the permute_G2S warp groups of all target ranks in this node.
               // Atomically reduce add 1 to the u32 flag of the last attn token chunk to all target ranks within the current node.
               for(int m = INTRA_NODE_S2G_GROUP::warp_rank(); m < NUM_OF_SPARSE_TO_DENSE_MAP_LOAD_ITER_PER_INPUT_TOKEN; m += INTRA_NODE_S2G_GROUP::warp_size()){
@@ -1679,6 +1706,7 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
                                : "l"(__cvta_generic_to_global(last_chunk_flag_addr)), "n"(1)
                                : "memory");
                 }
+              }
               }
               outstanding_in_flight_chunk = false;
             }
@@ -1846,21 +1874,12 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
             }
           }
         }
-        // Publish this chunk's self-destined TMA stores and bump this rank's own
-        // byte-counter by exactly the bytes they carried. The permute blocks
-        // gate on that counter with ld.acquire.sys, so the stores have to be
-        // drained and released first -- the same release protocol the chunk-flag
-        // path used, just targeting the counter the CFT consumer already polls.
-        if(cft_enabled && cft_self_bytes != 0){
-          cuda::ptx::cp_async_bulk_wait_group(cuda::ptx::n32_t<0>{});
-          asm volatile("fence.release.sys;" ::: "memory");
-          uint64_t* cft_self_slot = cft_self_counters
-            + (uint64_t)cft_global_chunk_id * (cft::kCounterStride / sizeof(uint64_t));
-          asm volatile("red.relaxed.sys.global.add.u64 [%0], %1;"
-                       :
-                       : "l"(__cvta_generic_to_global(cft_self_slot)), "l"(cft_self_bytes)
-                       : "memory");
-        }
+        // This chunk's self-destined bytes are published at the chunk-boundary
+        // block below, on the same deferred schedule the chunk-flag path uses
+        // for its flags. Publishing them here would mean an unconditional
+        // cp_async_bulk_wait_group<0> -- a full drain of the TMA pipe -- once per
+        // chunk, which is precisely what the flag path avoids by notifying chunk
+        // N partway into chunk N+1 at depth NUM_OF_ADDITIONAL_IN_FLIGHT_S2G.
 #if HYBRID_EP_CFT_DEBUG_PROD
         if(cft_enabled){
           #pragma unroll
@@ -1884,16 +1903,22 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
         int global_chunk_id = num_of_chunks_per_rank * NUM_OF_RANKS_PER_NODE * node_id + num_of_chunks_per_rank * local_rank + i;
         // If the current chunk does not have NUM_OF_ADDITIONAL_IN_FLIGHT_S2G dst token entry in-flight, which is possible of rdma_to_attn map is really sparse.
         // We need to wait for both previous and current chunks' S2G entry to finish and notify the permute_G2S warp groups.
-        if(!cft_enabled && outstanding_in_flight_chunk){
+        if(outstanding_in_flight_chunk){
           // Wait for all previous chunk's(i.e. previous and current chunk) S2G finish.
           cuda::ptx::cp_async_bulk_wait_group(cuda::ptx::n32_t<0>{});
-          // Need a system-scope release memory fence to let all target ranks can observe the side effect of TMA writes of this chunk 
+          // Need a system-scope release memory fence to let all target ranks can observe the side effect of TMA writes of this chunk
           // before they can observe the update of the flags.
           // Required for both intra-node (NVLink peer memory) and inter-node communication.
           asm volatile("fence.release.sys;"
                         :
-                        : 
+                        :
                         : "memory");
+          if(cft_enabled){
+            cft_bump_self(last_chunk_global_chunk_id, cft_self_bytes_last_chunk);
+            cft_bump_self(cft_global_chunk_id, cft_self_bytes);
+            cft_self_bytes_last_chunk = 0;
+            cft_self_bytes = 0;
+          }else{
           // Notify the permute_G2S warp groups of all target ranks in this node.
           // Atomically reduce add 1 to the u32 flag of this attn token chunk to all target ranks within the current node.
           for(int k = INTRA_NODE_S2G_GROUP::warp_rank(); k < NUM_OF_SPARSE_TO_DENSE_MAP_LOAD_ITER_PER_INPUT_TOKEN; k += INTRA_NODE_S2G_GROUP::warp_size()){
@@ -1915,13 +1940,18 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
                            : "memory");
             }
           }
+          }
           outstanding_in_flight_chunk = false;
         }else{ // Otherwise, the current chunks is in-flight.
           outstanding_in_flight_chunk = true;
         }
 
-        // Update last chunk's id.
+        // Update last chunk's id, and carry its self-destined byte total so the
+        // deferred release above can publish it partway into the next chunk.
         last_chunk_global_chunk_id = global_chunk_id;
+        if(cft_enabled && outstanding_in_flight_chunk){
+          cft_self_bytes_last_chunk = cft_self_bytes;
+        }
 #endif
         // Before goto next chunk, go to next sparse_to_dense map stage.
         sparse_to_dense_map_stage += 1;
@@ -1934,16 +1964,23 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
 #ifdef HYBRID_EP_BUILD_PERMUTE_FUSION_ENABLE
     // When all chunks have been processed, we need to check whether the last chunk is still in-flight.
     // If so, wait for it and notify the permute_G2S warp groups.
-    if(!cft_enabled && outstanding_in_flight_chunk){
+    if(outstanding_in_flight_chunk){
       // Wait for the last chunk's S2G finish.
       cuda::ptx::cp_async_bulk_wait_group(cuda::ptx::n32_t<0>{});
-      // Need a system-scope release memory fence to let all target ranks can observe the side effect of TMA writes of this chunk 
+      // Need a system-scope release memory fence to let all target ranks can observe the side effect of TMA writes of this chunk
       // before they can observe the update of the flags.
       // Required for both intra-node (NVLink peer memory) and inter-node communication.
       asm volatile("fence.release.sys;"
                     :
-                    : 
+                    :
                     : "memory");
+      if(cft_enabled){
+        // Last deferred self release. Without this the consumer's cumulative
+        // byte target for the final chunk is short by exactly this rank's own
+        // share and its poll never completes.
+        cft_bump_self(last_chunk_global_chunk_id, cft_self_bytes_last_chunk);
+        cft_self_bytes_last_chunk = 0;
+      }else{
       // Notify the permute_G2S warp groups of all target ranks in this node.
       // Atomically reduce add 1 to the u32 flag of the last attn token chunk to all target ranks within the current node.
       for(int i = INTRA_NODE_S2G_GROUP::warp_rank(); i < NUM_OF_SPARSE_TO_DENSE_MAP_LOAD_ITER_PER_INPUT_TOKEN; i += INTRA_NODE_S2G_GROUP::warp_size()){
@@ -1958,6 +1995,7 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
                         : "l"(__cvta_generic_to_global(last_chunk_flag_addr)), "n"(1)
                         : "memory");
         }
+      }
       }
     }
 #endif
