@@ -268,17 +268,38 @@ void NVLCoordinator::finalize_cft() {
         return;
     }
 
-    dispatch_buffers.cft_peer_le_ids = cft.peer_le_ids_dev;
+    // HYBRID_EP_CFT_TRANSPORT=tma keeps everything about the CFT configuration
+    // except the transport: the endpoint is still created, the dispatch output
+    // buffer still lives in the FABRIC-backed allocation, and use_shared_buffer
+    // is still opted out of -- but every destination takes the original TMA +
+    // chunk-flag path.
+    //
+    // This exists because enabling CFT changes two things at once. It swaps the
+    // publish sequence (the intended experiment) AND it moves the entire ~58 MB
+    // dispatch output buffer from remote_allocator to a CU_MEM_HANDLE_TYPE_FABRIC
+    // VMM mapping that the permute blocks' G2S loads and every self-destined
+    // store now read through (an uncontrolled confound). Without this switch
+    // there is no way to tell how much of the measured regression belongs to
+    // which. Run it before drawing any conclusion from a CFT-vs-baseline delta.
+    const char* transport_env = std::getenv("HYBRID_EP_CFT_TRANSPORT");
+    const bool transport_tma = (transport_env != nullptr && std::string(transport_env) == "tma");
+
+    dispatch_buffers.cft_peer_le_ids = transport_tma ? nullptr : cft.peer_le_ids_dev;
     dispatch_buffers.cft_peer_token_off = cft.peer_token_off_dev;
     dispatch_buffers.cft_peer_prob_off = cft.peer_prob_off_dev;
     dispatch_buffers.cft_peer_sf_off = cft.peer_sf_off_dev;
     dispatch_buffers.cft_peer_counter_off = cft.peer_counter_off_dev;
-    dispatch_buffers.cft_local_counters = cft.local_counters;
-    dispatch_buffers.cft_expected_bytes = cft.expected_bytes_accum;
+    dispatch_buffers.cft_local_counters = transport_tma ? nullptr : cft.local_counters;
+    dispatch_buffers.cft_expected_bytes = transport_tma ? nullptr : cft.expected_bytes_accum;
 
-    cft_active = true;
+    cft_active = !transport_tma;
     if (local_rank == 0) {
-        fprintf(stderr, "[hybrid_ep][cft] enabled: counted fabric puts replace intra-node TMA + chunk flags\n");
+        if (transport_tma) {
+            fprintf(stderr, "[hybrid_ep][cft] buffer only (HYBRID_EP_CFT_TRANSPORT=tma): "
+                            "fabric-backed allocation with the original TMA + chunk-flag path\n");
+        } else {
+            fprintf(stderr, "[hybrid_ep][cft] enabled: counted fabric puts replace intra-node TMA + chunk flags\n");
+        }
     }
 }
 
