@@ -125,12 +125,22 @@ __device__ __forceinline__ unsigned smem_u32(const void* p) {
 __device__ __forceinline__ unsigned long long poll_counter(const uint64_t* counter, uint64_t expect_bytes) {
   unsigned long long v = 0;
   unsigned long long spins = 0;
-  do {
-    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(counter) : "memory");
+  // Poll relaxed and take the acquire once, on the way out. An acquire load per
+  // iteration puts an ordering barrier inside the spin, which buys nothing: only
+  // the final observation -- the one that releases the loop -- has to order the
+  // payload reads that follow it. This is what the ld.relaxed.sys chunk-flag
+  // poll it replaced already did.
+  for (;;) {
+    asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(counter) : "memory");
+    if (v >= expect_bytes) break;
 #if HYBRID_EP_CFT_POLL_MAX_SPINS
     if (++spins >= HYBRID_EP_CFT_POLL_MAX_SPINS) break;
 #endif
-  } while (v < expect_bytes);
+#if HYBRID_EP_CFT_POLL_BACKOFF_NS && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    __nanosleep(HYBRID_EP_CFT_POLL_BACKOFF_NS);
+#endif
+  }
+  asm volatile("fence.acquire.sys;" ::: "memory");
   return v;
 }
 
