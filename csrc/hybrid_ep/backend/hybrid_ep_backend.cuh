@@ -1451,23 +1451,50 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
                                                       SMEM_TYPE* smem_buffer_ptr)
 {
   static_assert(NUM_OF_IN_FLIGHT_S2G < NUM_OF_STAGES, "NUM_OF_IN_FLIGHT_S2G must smaller than NUM_OF_STAGES.");
-  // CFT path: each S2G warp owns one tracking mbarrier, initialized ONCE and
-  // driven by parity for the rest of the kernel. Re-initializing it between
-  // puts would clobber the previous put's still-in-flight completion report.
   const bool cft_enabled = (cft_peer_le_ids != nullptr);
-  __shared__ uint64_t cft_mbar_storage[INTRA_NODE_S2G_GROUP::warp_size()];
-  uint64_t* const cft_mbar = &cft_mbar_storage[INTRA_NODE_S2G_GROUP::warp_rank()];
-  unsigned cft_phase = 0;
-  // Token entries whose puts have been enqueued but not yet flushed, and the
-  // oldest such stage. A counted put reads its source tile asynchronously, so a
-  // stage may only be handed back to the producer after a flush confirms the
-  // tile has drained into the fabric injection path.
-  int cft_unflushed = 0;
-  int cft_oldest_stage = 0;
-  // Bytes this warp has enqueued since its last flush, used to flush on a byte
-  // threshold rather than per put.
-  uint32_t cft_unflushed_bytes = 0;
-  constexpr uint32_t CFT_FLUSH_BYTES = HYBRID_EP_CFT_FLUSH_BYTES;
+  // CFT path pipelining. Counted puts are accumulated into fixed-size batches of
+  // token entries; each batch owns its own tracking mbarrier so that a batch can
+  // be submitted and left in flight while an earlier one drains. This is the
+  // fabric analogue of the TMA path's in-flight window below: that path issues
+  // NUM_OF_IN_FLIGHT_S2G token entries before waiting for the oldest, and this
+  // one holds the same number of stages, just grouped into batches.
+  //
+  // Sizing them so CFT_PIPE_DEPTH * CFT_TOKENS_PER_BATCH == NUM_OF_IN_FLIGHT_S2G
+  // is what lets the self-destined TMA read-drain below use a compile-time
+  // immediate: when a batch is reclaimed, exactly the other (D-1) batches' worth
+  // of TMA groups are still legitimately outstanding.
+  constexpr int CFT_PIPE_DEPTH = HYBRID_EP_CFT_PIPE_DEPTH > 0 ? HYBRID_EP_CFT_PIPE_DEPTH : 1;
+  constexpr int CFT_TOKENS_PER_BATCH =
+      HYBRID_EP_CFT_TOKENS_PER_BATCH > 0
+          ? HYBRID_EP_CFT_TOKENS_PER_BATCH
+          : (NUM_OF_IN_FLIGHT_S2G / CFT_PIPE_DEPTH > 0 ? NUM_OF_IN_FLIGHT_S2G / CFT_PIPE_DEPTH : 1);
+  // Stages the CFT path may hold, and the TMA groups still outstanding for the
+  // batches younger than the one being reclaimed.
+  constexpr int CFT_STAGES_IN_FLIGHT = CFT_PIPE_DEPTH * CFT_TOKENS_PER_BATCH;
+  constexpr int CFT_TMA_READ_RESIDUAL = CFT_STAGES_IN_FLIGHT - CFT_TOKENS_PER_BATCH;
+  static_assert(CFT_STAGES_IN_FLIGHT < NUM_OF_STAGES,
+                "HYBRID_EP_CFT_PIPE_DEPTH * TOKENS_PER_BATCH must be smaller than NUM_OF_STAGES.");
+
+  // Each warp owns CFT_PIPE_DEPTH tracking mbarriers, each initialized ONCE and
+  // driven by its own tracked parity for the rest of the kernel (§4d).
+  // Re-initializing one between puts would clobber the previous put's
+  // still-in-flight completion report.
+  __shared__ uint64_t cft_mbar_storage[INTRA_NODE_S2G_GROUP::warp_size()][CFT_PIPE_DEPTH];
+  uint64_t* const cft_mbar_slots = &cft_mbar_storage[INTRA_NODE_S2G_GROUP::warp_rank()][0];
+  unsigned cft_phase[CFT_PIPE_DEPTH];
+  // Per-slot bookkeeping: how many token entries the batch covered, and whether
+  // it had any puts at all. With NUM_OF_RANKS_PER_NODE == 4 the sparse-to-dense
+  // load is a single 16B iteration, so only S2G warp 0 issues transfers; the
+  // other warps still walk the stages and must still release them, but they have
+  // nothing to submit and must not pay for a submit or a wait.
+  int cft_slot_tokens[CFT_PIPE_DEPTH];
+  bool cft_slot_armed[CFT_PIPE_DEPTH];
+  int cft_head = 0;            // slot currently being filled
+  int cft_tail = 0;            // oldest submitted-but-unreclaimed slot
+  int cft_open = 0;            // number of slots in flight
+  int cft_batch_tokens = 0;    // token entries accumulated into the head slot
+  int cft_batch_puts = 0;      // puts enqueued into the head slot
+  int cft_release_stage = 0;   // next stage to hand back to the G2S producer
   // Load rdma_to_attn_map using LDG.128. Each token will need 1 bool from this map.
   using rdma_to_attn_map_load_t = uint4;
   static_assert(sizeof(bool) == 1, "Bool is not 1 byte???");
@@ -1505,27 +1532,69 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
   // Only 1 thread per warp within the S2G warp group will be active, other threads will just exit.
   if(elect_sync(~0)){
     if(cft_enabled){
-      cft::mbar_init(cft_mbar);
-    }
-    // Flush every counted put this warp has enqueued, then hand the stages they
-    // sourced from back to the G2S producer. Called on the byte threshold and
-    // before anything that must observe the puts having drained.
-    auto cft_flush_pending = [&](){
-      if(cft_unflushed == 0) return;
-      cft::flush(cft_mbar, &cft_phase);
-      // Tokens destined for this rank itself still travel by TMA (see
-      // cft_exchange_handles), and those stores read the same shared-memory
-      // tiles. Drain their reads too before the stages go back to the producer.
-      cuda::ptx::cp_async_bulk_wait_group_read(cuda::ptx::n32_t<0>{});
-      for(int s = 0; s < cft_unflushed; s++){
-        int notify_stage = cft_oldest_stage + s;
-        if(notify_stage >= NUM_OF_STAGES) notify_stage -= NUM_OF_STAGES;
-        cuda::ptx::mbarrier_arrive(&smem_buffer_ptr->intra_node_mbarrier_buffer[notify_stage][1]);
+      #pragma unroll
+      for(int d = 0; d < CFT_PIPE_DEPTH; d++){
+        cft::mbar_init(&cft_mbar_slots[d]);
+        cft_phase[d] = 0;
+        cft_slot_tokens[d] = 0;
+        cft_slot_armed[d] = false;
       }
-      cft_oldest_stage += cft_unflushed;
-      if(cft_oldest_stage >= NUM_OF_STAGES) cft_oldest_stage -= NUM_OF_STAGES;
-      cft_unflushed = 0;
-      cft_unflushed_bytes = 0;
+    }
+    // Publish the batch currently being accumulated: submit its puts to the
+    // fabric and arrive at its barrier, without waiting. The stages it sourced
+    // from stay held until cft_reclaim_oldest() retires the slot.
+    auto cft_close_batch = [&](){
+      if(cft_batch_tokens == 0) return;
+      if(cft_batch_puts > 0){
+        cft::submit_and_arrive(&cft_mbar_slots[cft_head]);
+      }
+      cft_slot_tokens[cft_head] = cft_batch_tokens;
+      cft_slot_armed[cft_head] = (cft_batch_puts > 0);
+      cft_head = (cft_head + 1 == CFT_PIPE_DEPTH) ? 0 : cft_head + 1;
+      cft_open += 1;
+      cft_batch_tokens = 0;
+      cft_batch_puts = 0;
+    };
+    // Retire the oldest in-flight batch and hand its stages back to the G2S
+    // producer. TMA_RESIDUAL is how many self-destined TMA groups are allowed to
+    // remain outstanding: in steady state that is the younger batches' worth, and
+    // at a hard drain point it is 0.
+    auto cft_reclaim_oldest = [&](auto tma_residual){
+      if(cft_open == 0) return;
+      if(cft_slot_armed[cft_tail]){
+#if HYBRID_EP_CFT_USE_WAIT_READS
+        // Source-read completion is all this needs; see cft::wait_reads.
+        cft::wait_reads();
+        cft_phase[cft_tail] ^= 1u;
+#else
+        cft::wait_batch(&cft_mbar_slots[cft_tail], &cft_phase[cft_tail]);
+#endif
+      }
+      // Tokens destined for this rank itself still travel by TMA: this transport
+      // is tuned for remote NVLink memory, and reaching local memory through it
+      // is slower than a plain pointer store, so the split is intentional rather
+      // than a workaround. Those stores read the same shared-memory tiles, so
+      // their reads have to drain before the stages go back -- but only down to
+      // the depth the younger batches still need, not to zero.
+      cuda::ptx::cp_async_bulk_wait_group_read(tma_residual);
+      const int n = cft_slot_tokens[cft_tail];
+      for(int s = 0; s < n; s++){
+        cuda::ptx::mbarrier_arrive(&smem_buffer_ptr->intra_node_mbarrier_buffer[cft_release_stage][1]);
+        cft_release_stage = (cft_release_stage + 1 == NUM_OF_STAGES) ? 0 : cft_release_stage + 1;
+      }
+      cft_slot_armed[cft_tail] = false;
+      cft_slot_tokens[cft_tail] = 0;
+      cft_tail = (cft_tail + 1 == CFT_PIPE_DEPTH) ? 0 : cft_tail + 1;
+      cft_open -= 1;
+    };
+    // Hard drain: close whatever is accumulating and retire every in-flight
+    // batch. Used at kernel end, where the tail of the last chunk must reach the
+    // fabric or the consumer would spin on a counter that can no longer advance.
+    auto cft_drain_all = [&](){
+      cft_close_batch();
+      while(cft_open > 0){
+        cft_reclaim_oldest(cuda::ptx::n32_t<0>{});
+      }
     };
     // First warp(thread) will load the sparse_to_dense map for the first chunk for this CUDA block if any.
     if(INTRA_NODE_S2G_GROUP::warp_rank() == 0){
@@ -1731,8 +1800,8 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
                                        cft_cntr_off,
                                        &smem_buffer_ptr->intra_node_token_buffer[stage][0],
                                        CFT_TOKEN_BYTES,
-                                       cft_mbar);
-                      cft_unflushed_bytes += CFT_TOKEN_BYTES;
+                                       &cft_mbar_slots[cft_head]);
+                      cft_batch_puts += 1;
 
                       if constexpr(FORWARD_DISPATCH){
                         cft::put_enqueue(cft_le,
@@ -1741,8 +1810,8 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
                                          cft_cntr_off,
                                          &smem_buffer_ptr->intra_node_prob_buffer[stage][0],
                                          CFT_PROB_BYTES,
-                                         cft_mbar);
-                        cft_unflushed_bytes += CFT_PROB_BYTES;
+                                         &cft_mbar_slots[cft_head]);
+                        cft_batch_puts += 1;
                       }
 
                       if constexpr(std::is_same<TOKEN_DATA_TYPE, uint8_t>::value){
@@ -1752,8 +1821,8 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
                                          cft_cntr_off,
                                          &smem_buffer_ptr->intra_node_scaling_factor_buffer[stage][0],
                                          CFT_SF_BYTES,
-                                         cft_mbar);
-                        cft_unflushed_bytes += CFT_SF_BYTES;
+                                         &cft_mbar_slots[cft_head]);
+                        cft_batch_puts += 1;
                       }
 #if HYBRID_EP_CFT_DEBUG_PROD
                       cft_dbg_bytes[remote_rank_id] += (unsigned long long)CFT_TOKEN_BYTES
@@ -1804,17 +1873,24 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
               }
               if(cft_enabled){
                 // Commit whatever self-destined TMA stores this token entry
-                // issued, so cft_flush_pending can drain their reads before the
+                // issued, so the reclaim path can drain their reads before the
                 // stage is recycled. An empty group is harmless.
                 cuda::ptx::cp_async_bulk_commit_group();
-                // The counted puts for this token entry are queued but not yet
-                // submitted. Hold the stage until a flush confirms the tile has
-                // drained, then hand back every stage the flush covered at once.
-                // Flushing on a byte threshold rather than per put keeps the
-                // fabric queue fed instead of round-tripping on every token.
-                cft_unflushed += 1;
-                if(cft_unflushed >= NUM_OF_IN_FLIGHT_S2G || cft_unflushed_bytes >= CFT_FLUSH_BYTES){
-                  cft_flush_pending();
+                // Accumulate into the batch being filled. Batching on token
+                // count rather than bytes keeps every warp in the S2G group
+                // closing batches at the same token entries, which matters
+                // because the stage-release barrier expects one arrival per warp
+                // and because the TMA read-drain depth below has to be a
+                // compile-time immediate.
+                cft_batch_tokens += 1;
+                if(cft_batch_tokens >= CFT_TOKENS_PER_BATCH){
+                  cft_close_batch();
+                  // Retire the oldest batch only once the window is full, so the
+                  // batch just submitted stays in flight rather than being
+                  // waited on immediately.
+                  if(cft_open >= CFT_PIPE_DEPTH){
+                    cft_reclaim_oldest(cuda::ptx::n32_t<CFT_TMA_READ_RESIDUAL>{});
+                  }
                 }
               }else{
               // Commit the previous issued S2G TMA instructions for the same shared memory token entry to a bulk async copy group.
@@ -1965,9 +2041,11 @@ inline __device__ void S2G_warp_group_device_function(const int local_rank,
     // the last chunk would never reach the fabric and the consumer would spin
     // on a byte-counter that can no longer advance.
     if(cft_enabled){
-      cft_flush_pending();
+      cft_drain_all();
 #if HYBRID_EP_CFT_DEBUG
-      const unsigned cft_faults = cft::fault_count(cft_mbar);
+      unsigned cft_faults = 0;
+      #pragma unroll
+      for(int d = 0; d < CFT_PIPE_DEPTH; d++) cft_faults += cft::fault_count(&cft_mbar_slots[d]);
 #ifdef HYBRID_EP_BUILD_PERMUTE_FUSION_ENABLE
       const int cft_dbg_fused_end = 1;
 #else

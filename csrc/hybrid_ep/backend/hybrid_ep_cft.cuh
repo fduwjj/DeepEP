@@ -34,13 +34,23 @@
 //   §4f the byte-counter is monotonic and is never reset, so consumers must
 //       gate on a CUMULATIVE expected byte total, not a per-call one.
 //
-// Batched-submit API. `fabric.submit` is the flush that pushes queued puts to
-// the fabric. Issuing one submit per put serializes the queue; instead callers
-// enqueue several puts and flush once. Each enqueue accumulates its transaction
-// count with `mbarrier.expect_tx` but does NOT arrive -- the barrier carries an
-// arrival count of 1, so one arrival per put would complete one phase per put
-// and a single trailing wait would cover only the first. flush() issues the
-// submit, the single arrival, and the wait. See put_enqueue / flush below.
+// Batched, pipelined submit API. `fabric.submit` pushes queued puts to the
+// fabric. It is a queue-flush operation, not a free annotation, so issuing one
+// per put stalls the path the puts travel down. Callers therefore enqueue
+// several puts per batch. Each enqueue accumulates its transaction count with
+// `mbarrier.expect_tx` but does NOT arrive -- the barrier carries an arrival
+// count of 1, so one arrival per put would complete one phase per put and a
+// single trailing wait would cover only the first.
+//
+// The publish and the wait are separate calls, and callers are expected to keep
+// several batches in flight across distinct barriers:
+//   put_enqueue x N -> submit_and_arrive(slot k)   // non-blocking
+//   ... keep going ...
+//   wait_batch(slot k-D)                           // reclaim, D batches later
+// Waiting on the batch just submitted would hold the issuing warp at pipeline
+// depth 1. Nothing downstream needs that wait -- the consumer's arrival signal
+// is the destination byte-counter, not this barrier, which exists only so the
+// source shared-memory tiles can be recycled.
 // ============================================================================
 
 #pragma once
@@ -100,13 +110,42 @@ static constexpr uint64_t kCounterStride = 256;
 #define HYBRID_EP_CFT_DEBUG_PROD 0
 #endif
 
-// How many enqueued bytes a warp accumulates before issuing fabric.submit.
-// Submitting per put round-trips the queue; batching keeps it fed. One bf16
-// token at HIDDEN_DIM 7168 is 14336 B, so the default flushes roughly per
-// token. Measured effect on raw bandwidth is small (a few percent), so this is
-// primarily a knob rather than a lever.
-#ifndef HYBRID_EP_CFT_FLUSH_BYTES
-#define HYBRID_EP_CFT_FLUSH_BYTES 16384u
+// How many counted-put batches a warp keeps in flight, each with its own
+// tracking mbarrier. This is the fabric analogue of the TMA path's
+// cp_async_bulk_wait_group_read<NUM_OF_IN_FLIGHT_S2G> window: a batch is
+// submitted and left in flight while earlier batches drain, so the issuing warp
+// is never blocked on the batch it just submitted.
+//
+// Depth 1 degenerates to "submit, then block until it completes before
+// enqueuing anything else". Compile-time because the matching TMA read-drain
+// depth has to be an immediate operand.
+#ifndef HYBRID_EP_CFT_PIPE_DEPTH
+#define HYBRID_EP_CFT_PIPE_DEPTH 2
+#endif
+
+// Token entries per batch. 0 => derive as NUM_OF_IN_FLIGHT_S2G / PIPE_DEPTH, so
+// the CFT path holds the same number of shared-memory stages in flight as the
+// TMA path it replaces.
+//
+// Set PIPE_DEPTH=1 and TOKENS_PER_BATCH=1 to reproduce the original
+// submit-and-block-on-every-token behaviour for A/B. That combination is what
+// the shipped default HYBRID_EP_CFT_FLUSH_BYTES=16384 produced in practice: one
+// bf16 token at HIDDEN_DIM 7168 is 14336 B, plus 128 B of prob, so the byte
+// threshold fired after every single token and the batching never engaged.
+#ifndef HYBRID_EP_CFT_TOKENS_PER_BATCH
+#define HYBRID_EP_CFT_TOKENS_PER_BATCH 0
+#endif
+
+// Consumer poll backoff in nanoseconds; 0 disables. The counters live in
+// fabric-backed memory and up to num_of_blocks_permute blocks poll them
+// concurrently, so an unthrottled spin is not free.
+#ifndef HYBRID_EP_CFT_POLL_BACKOFF_NS
+#define HYBRID_EP_CFT_POLL_BACKOFF_NS 32
+#endif
+
+// EXPERIMENTAL, off by default -- see wait_reads() below before enabling.
+#ifndef HYBRID_EP_CFT_USE_WAIT_READS
+#define HYBRID_EP_CFT_USE_WAIT_READS 0
 #endif
 
 // Generic -> shared 32-bit address.
@@ -193,17 +232,37 @@ __device__ __forceinline__ void put_enqueue(unsigned le_id,
       : "memory");
 }
 
-// Flush the queued puts to the fabric and wait for their source-side
-// completion, so the shared-memory tiles they read from may be reused. Waits on
-// the TRACKED parity (never a hardcoded 0) and flips it (§4d).
+// Push this warp's queued puts to the fabric and arrive at their tracking
+// barrier, WITHOUT waiting. This is the hot-path publish step.
+//
+// Two reasons the wait is split out. First, the arrival signal on this path is
+// the destination hardware byte-counter, not this barrier -- the consumer never
+// looks at it, so nothing downstream needs the producer to have observed
+// completion. The barrier exists only so the source shared-memory tiles can be
+// recycled, which is a pipeline-depth question, not a per-batch one. Second,
+// the recommended error-handling split for this transport puts detection on the
+// consumer (data validity / timeout) rather than having the initiator block to
+// inspect its own barrier. The initiator is only obliged to submit and arrive.
+//
+// The submit itself is not free -- it is a queue flush, and issuing one per
+// token stalls the very path the puts travel down, which is why callers
+// accumulate several token entries into a batch before calling this.
+__device__ __forceinline__ void submit_and_arrive(uint64_t* mbar) {
+  const unsigned mb = smem_u32(mbar);
+  asm volatile("fabric.submit;" ::: "memory");
+  // The single arrival covering every put expect_tx'd into this barrier. The
+  // arrival is also what orders the submit before any observation of the
+  // barrier, so it is required even though we do not wait here.
+  asm volatile("mbarrier.arrive.relaxed.cta.shared::cta.b64 _, [%0];" ::"r"(mb) : "memory");
+}
+
+// Wait for one previously submitted batch to complete, so the shared-memory
+// tiles it read from may be reused. Waits on the TRACKED parity (never a
+// hardcoded 0) and flips it (§4d).
 // Returns 1 if the batch completed within the spin budget, else 0.
-__device__ __forceinline__ unsigned flush(uint64_t* mbar, unsigned* phase) {
+__device__ __forceinline__ unsigned wait_batch(uint64_t* mbar, unsigned* phase) {
   const unsigned mb = smem_u32(mbar);
   const unsigned par = *phase & 1u;
-
-  asm volatile("fabric.submit;" ::: "memory");
-  // The single arrival covering every put expected above.
-  asm volatile("mbarrier.arrive.relaxed.cta.shared::cta.b64 _, [%0];" ::"r"(mb) : "memory");
 
   int done = 0, spins = 0;
   while (!done && spins++ < HYBRID_EP_CFT_PUT_WAIT_SPINS) {
@@ -216,6 +275,29 @@ __device__ __forceinline__ unsigned flush(uint64_t* mbar, unsigned* phase) {
   }
   *phase ^= 1u;
   return static_cast<unsigned>(done);
+}
+
+#if HYBRID_EP_CFT_USE_WAIT_READS
+// EXPERIMENTAL. fabric.wait.sync_restrict::reads is a partial-completion
+// mechanism aimed at exactly the job wait_batch() is being used for here: it waits only on the shared-memory reads
+// of prior submitted fabric operations, letting the source tile be recycled
+// without waiting on the whole operation. It is the direct analogue of
+// cp_async_bulk_wait_group_read, and if it works it should replace the mbarrier
+// wait on the reclaim path entirely -- which would also make the pipeline-depth
+// ring unnecessary.
+//
+// Gated OFF because this mnemonic has NOT been checked against the PTX ISA for
+// the toolkit in use. Confirm it assembles before trusting any measurement
+// taken with it.
+__device__ __forceinline__ void wait_reads() {
+  asm volatile("fabric.wait.sync_restrict::reads;" ::: "memory");
+}
+#endif
+
+// Back-compat wrapper: submit, arrive, and wait, as a single blocking call.
+__device__ __forceinline__ unsigned flush(uint64_t* mbar, unsigned* phase) {
+  submit_and_arrive(mbar);
+  return wait_batch(mbar, phase);
 }
 
 // Convenience: enqueue a single put and flush it immediately. Equivalent to the
@@ -246,6 +328,11 @@ __device__ __forceinline__ void mbar_init(uint64_t*) {}
 __device__ __forceinline__ void publish_smem() {}
 __device__ __forceinline__ void put_enqueue(unsigned, unsigned long long, unsigned long long, const void*, unsigned,
                                             uint64_t*) {}
+__device__ __forceinline__ void submit_and_arrive(uint64_t*) {}
+__device__ __forceinline__ unsigned wait_batch(uint64_t*, unsigned*) { return 0; }
+#if HYBRID_EP_CFT_USE_WAIT_READS
+__device__ __forceinline__ void wait_reads() {}
+#endif
 __device__ __forceinline__ unsigned flush(uint64_t*, unsigned*) { return 0; }
 __device__ __forceinline__ unsigned put_counted(unsigned, unsigned long long, unsigned long long, const void*, unsigned,
                                                 uint64_t*, unsigned*) {
